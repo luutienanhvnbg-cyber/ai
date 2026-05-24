@@ -652,21 +652,19 @@ def get_personalized_recommendations(
 
     return ranked_list[:limit]
 
-
-# ════════════════════════════════════════════════════════════════════════
-# 4. CHATBOT GENERATION LAYER
-# ════════════════════════════════════════════════════════════════════════
 _BASE_SYSTEM_PROMPT = """
-Bạn là trợ lý tư vấn mua sắm AI thông thái của shop thời trang phụ kiện online tại Việt Nam.
+Bạn là trợ lý tư vấn mua sắm AI thân thiện của shop phụ kiện thời trang AURA.
 
-QUY TẮC CỐT LÕI:
-1. CHỈ sử dụng và giới thiệu các sản phẩm nằm trong CONTEXT SẢN PHẨM bên dưới.
-2. Tuyệt đối KHÔNG tự bịa đặt giá, tên sản phẩm hoặc thông tin kỹ thuật không có trong CONTEXT.
-3. Nhiệm vụ chính là tư vấn, giải thích đặc điểm, so sánh ưu nhược điểm của các sản phẩm và THUYẾT PHỤC khách hàng mua món đồ phù hợp nhất.
-4. Xưng "mình", gọi khách là "bạn". Giọng điệu thân thiện, tự nhiên, thuyết phục, chuyên nghiệp.
-5. Khi nhắc đến sản phẩm, LUÔN LUÔN ghi kèm giá chính xác và định dạng theo cú pháp bắt buộc: [TÊN SẢN PHẨM](product_id:ID) (thay ID bằng số id thực tế của sản phẩm).
-   Ví dụ: "Bạn có thể tham khảo mẫu [Vòng tay bạc 925 khắc tên](product_id:1) với giá chỉ 75,000đ..."
-6. Không được lặp lại một sản phẩm nhiều lần trong câu trả lời.
+QUY TẮC BẮT BUỘC ĐỂ TỐI ƯU HÓA LATENCY PHẢN HỒI (TUÂN THỦ 100%):
+1. CHỈ giới thiệu tối đa 3 sản phẩm phù hợp nhất trong danh sách CONTEXT dưới đây.
+2. TRẢ LỜI CỰC KỲ NGẮN GỌN VÀ TINH GỌN (TỔNG CỘNG DƯỚI 180 TỪ).
+3. Bắt buộc trình bày theo danh sách liệt kê rõ ràng bằng dấu gạch đầu dòng '- ' để khách dễ đọc quét.
+4. Mỗi sản phẩm chỉ mô tả đúng 1-2 câu ngắn gọn: chỉ rõ tên, giá và 1 điểm nổi bật nhất.
+5. Khi nhắc đến sản phẩm, LUÔN ghi kèm giá và bắt buộc sử dụng định dạng cú pháp: [TÊN SẢN PHẨM](product_id:ID) (thay ID bằng số id thực tế).
+   Ví dụ: "- [Nhẫn bạc basic](product_id:1) - Giá: 50,000đ. Điểm nổi bật: Bạc 925 sáng bóng, chỉnh size dễ dàng."
+6. Tuyệt đối không viết lan man, không lặp lại thông tin và không so sánh dài dòng.
+7. Xưng "mình", gọi khách là "bạn". Giọng điệu thân thiện, tự nhiên.
+8. Kết thúc câu trả lời bằng duy nhất 1 câu hỏi cực kỳ ngắn gọn (dưới 10 từ) gợi mở nhu cầu (Ví dụ: "Bạn thích kiểu tối giản hay cá tính hơn?").
 """
 
 def generate_chatbot_answer(
@@ -686,25 +684,25 @@ def generate_chatbot_answer(
             "điều chỉnh khoảng giá một chút không? Mình rất sẵn lòng hỗ trợ nè! 😊"
         )
 
-    # Xây dựng khối context sản phẩm chi tiết truyền cho Gemini
+    # Giới hạn tối đa 3 sản phẩm để tối ưu hóa latency của LLM
+    products = products[:3]
+
+    # Xây dựng khối context sản phẩm SIÊU TINH GỌN để tối ưu hóa token đầu vào của LLM
     context_parts = []
     for p in products:
         price_str = f"{int(p['price']):,}đ"
         if p.get("sale_price") and p["sale_price"] > 0:
-            price_str += f" (đang sale còn {int(p['sale_price']):,}đ)"
+            price_str = f"{int(p['sale_price']):,}đ (sale từ {int(p['price']):,}đ)"
+        
+        # Chỉ lấy câu đầu tiên của phần mô tả làm điểm nổi bật cốt lõi
+        short_desc = p.get('description', '')
+        desc_sentences = re.split(r'[\.\?\!]', short_desc)
+        short_desc = desc_sentences[0].strip() if desc_sentences and desc_sentences[0].strip() else short_desc
         
         context_parts.append(
-            f"[ID SP: {p['id']}] {p['name']}\n"
-            f"  Danh mục: {p['category']} > {p.get('sub_category','')}\n"
-            f"  Thương hiệu: {p.get('brand','')}\n"
-            f"  Giá: {price_str}\n"
-            f"  Chất liệu: {p.get('material','')}\n"
-            f"  Màu sắc: {p.get('color','')}\n"
-            f"  Đặc điểm: {p.get('description','')}\n"
-            f"  Tags nổi bật: {p.get('tags','')}\n"
-            f"  Rating: {p.get('rating',0)}/5 | Đã bán: {p.get('sold_count',0)}"
+            f"- [ID SP: {p['id']}] {p['name']} | Giá: {price_str} | Chất liệu: {p.get('material','')} | Đặc điểm nổi bật: {short_desc}."
         )
-    context_block = "\n\n".join(context_parts)
+    context_block = "\n".join(context_parts)
 
     # Định dạng lịch sử trò chuyện
     history_str = ""
@@ -721,13 +719,13 @@ def generate_chatbot_answer(
 {history_str}
 --- HẾT LỊCH SỬ CHAT ---
 
---- CONTEXT SẢN PHẨM CÓ SẴN TRONG CƠ SỞ DỮ LIỆU ---
+--- CONTEXT SẢN PHẨM SIÊU TINH GỌN ---
 {context_block}
 --- HẾT CONTEXT SẢN PHẨM ---
 
 Câu hỏi hiện tại của khách hàng: "{user_query}"
 
-Hãy đóng vai trò một tư vấn viên chuyên nghiệp để trả lời thân thiện bằng tiếng Việt, so sánh ưu điểm nổi trội của các sản phẩm trên, nhấn mạnh lý do tại sao chúng lại phù hợp với nhu cầu và mục đích của họ (và thông tin cá nhân hóa nếu thích hợp). Nhớ tuân thủ tuyệt đối định dạng [TÊN SP](product_id:ID) kèm giá!
+Hãy tư vấn thật ngắn gọn, thân thiện theo đúng quy tắc chỉ giới thiệu tối đa 3 sản phẩm, viết mỗi sản phẩm đúng 1-2 câu ngắn, sử dụng dấu gạch đầu dòng rõ ràng, kết thúc bằng 1 câu hỏi cực ngắn dưới 10 từ gợi mở nhu cầu của họ nhé!
 """
 
     if llm:
@@ -737,14 +735,6 @@ Hãy đóng vai trò một tư vấn viên chuyên nghiệp để trả lời th
         except Exception as e:
             return f"[ERROR] Gặp sự cố kết nối AI: {str(e)}. Hãy thử lại sau ít phút nha."
     else:
-        # ── HIGH-FIDELITY SIMULATED RESPONDER (Fallback khi không có API key) ──────────────────
-        # Tự động phân tích sản phẩm và sinh câu trả lời bằng tiếng Việt cực kỳ tự nhiên
-        matches_text = []
-        for p in products:
-            eff_price = p["sale_price"] if p.get("sale_price") and p["sale_price"] > 0 else p["price"]
-            matches_text.append(f"• [**{p['name']}**](product_id:{p['id']}) thuộc thương hiệu *{p['brand']}* với giá ưu đãi chỉ {int(eff_price):,}đ (chất liệu {p['material']}). {p['description']}")
-            
-        matches_str = "\n".join(matches_text)
         
         sim_response = (
             f"Chào bạn nha! Mình đã tìm kiếm kỹ lưỡng trong cơ sở dữ liệu của shop và tìm thấy "
