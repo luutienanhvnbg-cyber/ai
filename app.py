@@ -23,11 +23,17 @@ app = FastAPI(
     version="1.0.0"
 )
 
-# Cấu hình CORS để giao tiếp mượt mà với frontend
+# Cấu hình CORS
+# Không được dùng allow_origins=["*"] cùng allow_credentials=True (browser block)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=[
+        "http://127.0.0.1:5502",
+        "http://localhost:5502",
+        "http://127.0.0.1:5500",  # Live Server VSCode mặc định
+        "http://localhost:5500",
+    ],
+    allow_credentials=False,   # Chỉ set True nếu dùng cookie thật
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -79,18 +85,29 @@ def get_products(category: Optional[str] = None, sub_category: Optional[str] = N
         raise HTTPException(status_code=500, detail="Database chua khoi tao. Hay chay python init_db.py")
         
     conn = _get_conn()
-    query = "SELECT * FROM products WHERE is_active = 1"
+    base_select = """
+        SELECT id, name, price,
+               COALESCE(old_price, 0) AS sale_price,
+               COALESCE(img, image_url, '') AS image_url,
+               COALESCE(rating, 4.5) AS rating,
+               COALESCE(stock, 0) AS stock,
+               COALESCE(description, '') AS description,
+               category,
+               COALESCE(sub_category, '') AS sub_category,
+               COALESCE(seller, brand, '') AS brand,
+               COALESCE(sold, sold_count, 0) AS sold_count
+        FROM products WHERE COALESCE(is_active, 1) = 1
+    """
     params = []
     
     if category:
-        # Chuyển đổi tên để so khớp không dấu đơn giản
-        query += " AND category = ?"
+        base_select += " AND category = ?"
         params.append(category.lower())
     if sub_category:
-        query += " AND sub_category = ?"
+        base_select += " AND sub_category = ?"
         params.append(sub_category.lower())
         
-    rows = conn.execute(query, params).fetchall()
+    rows = conn.execute(base_select, params).fetchall()
     conn.close()
     return [dict(r) for r in rows]
 
@@ -99,13 +116,52 @@ def get_products(category: Optional[str] = None, sub_category: Optional[str] = N
 def get_product_detail(product_id: int, session_token: Optional[str] = None, user_id: Optional[int] = None):
     """Lấy chi tiết sản phẩm và tự động ghi nhận sự kiện view_product."""
     conn = _get_conn()
-    row = conn.execute("SELECT * FROM products WHERE id = ? AND is_active = 1", (product_id,)).fetchone()
+    row = conn.execute("""
+        SELECT 
+            id, name, price,
+            COALESCE(old_price, 0) AS sale_price,
+            COALESCE(img, image_url, '') AS image_url,
+            COALESCE(rating, 4.5) AS rating,
+            COALESCE(stock, 0) AS stock,
+            COALESCE(description, '') AS description,
+            category,
+            COALESCE(sub_category, '') AS sub_category,
+            COALESCE(seller, brand, '') AS brand,
+            COALESCE(sold, sold_count, 0) AS sold_count,
+            COALESCE(material, '') AS material,
+            COALESCE(color, '') AS color,
+            COALESCE(warranty, '6 tháng') AS warranty,
+            COALESCE(origin, 'Việt Nam') AS origin,
+            COALESCE(is_active, 1) AS is_active
+        FROM products 
+        WHERE id = ?
+    """, (product_id,)).fetchone()
     
     if not row:
         conn.close()
         raise HTTPException(status_code=404, detail="Khong tim thay san pham")
         
     p = dict(row)
+    
+    # Nếu DB không có cột material/color/warranty/origin (MySQL stdshop cũ),
+    # trích xuất từ description hoặc trả về giá trị mặc định hợp lý
+    if not p.get("material"):
+        desc = p.get("description", "")
+        import re
+        mat_match = re.search(r'(bạc|titan|thép|vàng|ngọc trai|gỗ|đá|inox|đồng thau)', desc, re.IGNORECASE)
+        p["material"] = mat_match.group(1).capitalize() if mat_match else "Hợp kim cao cấp"
+    
+    if not p.get("color"):
+        desc = p.get("description", "")
+        col_match = re.search(r'(bạc|vàng|đen|trắng|hồng|xanh|nâu|be|tím)', desc, re.IGNORECASE)
+        p["color"] = col_match.group(1).capitalize() if col_match else "Đa màu"
+    
+    if not p.get("warranty"):
+        p["warranty"] = "6 tháng"
+    
+    if not p.get("origin"):
+        p["origin"] = "Việt Nam"
+        
     conn.close()
     
     # Tự động log sự kiện xem hàng (view_product) nếu có phiên
@@ -124,12 +180,31 @@ def get_product_detail(product_id: int, session_token: Optional[str] = None, use
 def get_cart(user_id: int):
     """Lấy thông tin giỏ hàng của user."""
     conn = _get_conn()
-    rows = conn.execute("""
-        SELECT p.id, p.name, p.price, p.sale_price, ci.quantity, p.image_url, p.category, p.sub_category
-        FROM cart_items ci
-        JOIN products p ON p.id = ci.product_id
-        WHERE ci.user_id = ? AND p.is_active = 1
-    """, (user_id,)).fetchall()
+    # Thử bảng cart trước (Node.js), fallback về cart_items (Python demo)
+    try:
+        rows = conn.execute("""
+            SELECT p.id, p.name, p.price,
+                   COALESCE(p.old_price, 0)        AS sale_price,
+                   COALESCE(p.img, p.image_url, '') AS image_url,
+                   c.qty                            AS quantity,
+                   p.category,
+                   COALESCE(p.sub_category, '')     AS sub_category
+            FROM cart c
+            JOIN products p ON p.id = c.product_id
+            WHERE c.user_id = ?
+        """, (user_id,)).fetchall()
+    except Exception:
+        rows = conn.execute("""
+            SELECT p.id, p.name, p.price,
+                   COALESCE(p.old_price, 0)        AS sale_price,
+                   COALESCE(p.img, p.image_url, '') AS image_url,
+                   ci.quantity,
+                   p.category,
+                   COALESCE(p.sub_category, '')     AS sub_category
+            FROM cart_items ci
+            JOIN products p ON p.id = ci.product_id
+            WHERE ci.user_id = ?
+        """, (user_id,)).fetchall()
     conn.close()
     return [dict(r) for r in rows]
 
@@ -201,16 +276,31 @@ def checkout(req: CheckoutRequest):
     và tự động ghi nhận sự kiện purchase để cập nhật điểm sở thích.
     """
     conn = _get_conn()
-    cart_items = conn.execute("""
-        SELECT p.id, p.price, p.sale_price, ci.quantity
-        FROM cart_items ci
-        JOIN products p ON p.id = ci.product_id
-        WHERE ci.user_id = ?
-    """, (req.user_id,)).fetchall()
-    
+    # Thử bảng cart (Node.js) trước, fallback về cart_items
+    try:
+        cart_items = conn.execute("""
+            SELECT p.id, p.price,
+                   COALESCE(p.old_price, 0) AS sale_price,
+                   c.qty AS quantity
+            FROM cart c
+            JOIN products p ON p.id = c.product_id
+            WHERE c.user_id = ?
+        """, (req.user_id,)).fetchall()
+        if not cart_items:
+            raise Exception("empty")
+    except Exception:
+        cart_items = conn.execute("""
+            SELECT p.id, p.price,
+                   COALESCE(p.old_price, 0) AS sale_price,
+                   ci.quantity
+            FROM cart_items ci
+            JOIN products p ON p.id = ci.product_id
+            WHERE ci.user_id = ?
+        """, (req.user_id,)).fetchall()
+
     if not cart_items:
         conn.close()
-        raise HTTPException(status_code=400, detail="Gio hang trong rỗng")
+        raise HTTPException(status_code=400, detail="Gio hang trong rong")
 
     # Tính tổng giá trị đơn hàng
     total_amount = 0.0
@@ -454,9 +544,9 @@ def simulate_behavior(req: SimulationRequest):
 # STATIC FILES SERVING & ENTRYPOINT
 # ════════════════════════════════════════════════════════════════════════
 # Mount thư mục static để phục vụ giao diện web
-app.mount("/", StaticFiles(directory="static", html=True), name="static")
+# app.mount("/", StaticFiles(directory="static", html=True), name="static")
 
 if __name__ == "__main__":
     import uvicorn
     # Chạy server ở cổng 8000
-    uvicorn.run("app:app", host="127.0.0.1", port=8000, reload=True)
+    uvicorn.run("app:app", host="127.0.0.1", port=8000, reload=False)
